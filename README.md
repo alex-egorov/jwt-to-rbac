@@ -2,6 +2,8 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/banzaicloud/jwt-to-rbac)](https://goreportcard.com/report/github.com/banzaicloud/jwt-to-rbac)
 [![Docker Automated build](https://img.shields.io/docker/cloud/automated/banzaicloud/jwt-to-rbac.svg)](https://hub.docker.com/r/banzaicloud/jwt-to-rbac)
 
+## Info from Vasilev Maksim
+Алекс, привет! Потерял контакты, написал тебе на почту, но ты не ответил ((( моя почта vasilevm на Я - давай спишимся
 
 ## JWT-to-RBAC
 
