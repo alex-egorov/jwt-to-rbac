@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	clientrbacv1 "k8s.io/client-go/kubernetes/typed/rbac/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
 const defautlLabelKey string = "generatedby"
@@ -93,6 +95,7 @@ type RBACHandler struct {
 	coreClientSet *clientcorev1.CoreV1Client
 	rbacClientSet *clientrbacv1.RbacV1Client
 	logger        logur.Logger
+	host          string
 }
 
 type RBACList struct {
@@ -108,38 +111,38 @@ type SACredential struct {
 
 // NewRBACHandler create RBACHandler
 func NewRBACHandler(kubeconfig string, logger logur.Logger) (*RBACHandler, error) {
-	coreClientSet, rbacClientSet, err := getK8sClientSets(kubeconfig, logger)
+	coreClientSet, rbacClientSet, host, err := getK8sClientSets(kubeconfig, logger)
 	if err != nil {
 		return nil, err
 	}
-	return &RBACHandler{coreClientSet, rbacClientSet, logger}, nil
+	return &RBACHandler{coreClientSet, rbacClientSet, logger, host}, nil
 }
 
-func getK8sClientSets(kubeconfig string, logger logur.Logger) (*clientcorev1.CoreV1Client, *clientrbacv1.RbacV1Client, error) {
+func getK8sClientSets(kubeconfig string, logger logur.Logger) (*clientcorev1.CoreV1Client, *clientrbacv1.RbacV1Client, string, error) {
 	var config *rest.Config
 	var err error
 	if kubeconfig == "" {
 		logger.Debug("using in-cluster configuration", nil)
 		config, err = rest.InClusterConfig()
 		if err != nil {
-			return nil, nil, emperror.Wrap(err, "failed to get incluster config")
+			return nil, nil, "", emperror.Wrap(err, "failed to get incluster config")
 		}
 	} else {
 		logger.Debug("using configuration from", map[string]interface{}{"kubeconfig": kubeconfig})
 		config, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
 		if err != nil {
-			return nil, nil, emperror.WrapWith(err, "failed to get kubernetes config", "kubeconfig", kubeconfig)
+			return nil, nil, "", emperror.WrapWith(err, "failed to get kubernetes config", "kubeconfig", kubeconfig)
 		}
 	}
 	coreClientSet, err := clientcorev1.NewForConfig(config)
 	if err != nil {
-		return nil, nil, emperror.Wrap(err, "cannot create new core clientSet")
+		return nil, nil, "", emperror.Wrap(err, "cannot create new core clientSet")
 	}
 	rbacClientSet, err := clientrbacv1.NewForConfig(config)
 	if err != nil {
-		return nil, nil, emperror.Wrap(err, "cannot create new rbac clientSet")
+		return nil, nil, "", emperror.Wrap(err, "cannot create new rbac clientSet")
 	}
-	return coreClientSet, rbacClientSet, nil
+	return coreClientSet, rbacClientSet, config.Host, nil
 }
 
 // ListRBACResources clusterrolebindings
@@ -310,7 +313,7 @@ func (rh *RBACHandler) createClusterRoleBinding(crb *clusterRoleBinding) error {
 		return err
 	}
 	bindObj.SetOwnerReferences(ownerReferences)
-	_, err = rh.rbacClientSet.ClusterRoleBindings().Create(bindObj)
+	_, err = rh.rbacClientSet.ClusterRoleBindings().Update(bindObj)
 	if err != nil {
 		return emperror.WrapWith(err, "create clusterrolebinding failed", "ClusterRoleBinding", crb.name)
 	}
@@ -353,7 +356,7 @@ func (rh *RBACHandler) createRoleBinding(rb *roleBinding) error {
 				Name:     rb.roleName,
 			},
 		}
-		_, err := rh.rbacClientSet.RoleBindings(ns).Create(bindObj)
+		_, err := rh.rbacClientSet.RoleBindings(ns).Update(bindObj)
 		if err != nil {
 			return emperror.WrapWith(err, "create rolebinding failed", "RoleBinding", rb.name)
 		}
@@ -393,7 +396,7 @@ func (rh *RBACHandler) createClusterRole(cr *clusterRole) error {
 func (rh *RBACHandler) getAndCheckCRole(CRName string) error {
 	cRole, err := rh.rbacClientSet.ClusterRoles().Get(CRName, metav1.GetOptions{})
 	if err == nil {
-		if label, ok := cRole.ObjectMeta.Labels[defautlLabelKey]; !ok || label != defaultLabel[defautlLabelKey] {
+		if label, ok := cRole.Labels[defautlLabelKey]; !ok || label != defaultLabel[defautlLabelKey] {
 			return emperror.WrapWith(errors.New("label mismatch in clusterrole"),
 				"there is a ClusterRole without required label",
 				defautlLabelKey, defaultLabel[defautlLabelKey],
@@ -460,26 +463,29 @@ func githubRoleParser(groups []string, org string) []string {
 	return groupList
 }
 
+func ServiceAccountName(user *tokenhandler.User) (string, error) {
+	switch user.FederatedClaims.ConnectorID {
+	case "github":
+		return user.FederatedClaims.UserID, nil
+	case "ldap", "local":
+		r := strings.NewReplacer("@", "-", ".", "-", "_", "-")
+		return r.Replace(user.Email), nil
+	default:
+		return "", emperror.With(errors.New("connector is not implemented yet"), "ConnectorID", user.FederatedClaims.ConnectorID)
+	}
+}
+
 func generateRbacResources(user *tokenhandler.User, config *Config, nameSpaces []string, logger logur.Logger) (*rbacResources, error) {
-	var saName string
+	saName, err := ServiceAccountName(user)
+	if err != nil {
+		return nil, err
+	}
 	var groupList []string
 	switch user.FederatedClaims.ConnectorID {
 	case "github":
-		saName = user.FederatedClaims.UserID
 		groupList = githubRoleParser(user.Groups, config.GithubOrg)
-	case "ldap", "local":
-		r := strings.NewReplacer("@", "-", ".", "-", "_", "-")
-		saName = r.Replace(user.Email)
-		groupList = user.Groups
 	default:
-		return nil, emperror.With(errors.New("connector is not implemented yet"), "ConnectorID", user.FederatedClaims.ConnectorID)
-	}
-
-	if err := DeleteRBAC(saName, config, logger); err != nil {
-		if !strings.Contains(err.Error(), "not found") {
-			logger.Error(err.Error(), nil)
-			return nil, err
-		}
+		groupList = user.Groups
 	}
 
 	var clusterRoles []clusterRole
@@ -567,13 +573,18 @@ func CreateRBAC(user *tokenhandler.User, config *Config, logger logur.Logger) (*
 		logger.Error(err.Error(), nil)
 		return &ServiceAccount{}, err
 	}
+	if err := DeleteRBAC(rbacResources.serviceAccount.Name, config, logger); err != nil {
+		if !strings.Contains(err.Error(), "not found") {
+			logger.Error(err.Error(), nil)
+			return &ServiceAccount{}, err
+		}
+	}
 	if err := rbacHandler.createServiceAccount(&rbacResources.serviceAccount); err != nil {
 		logger.Error(err.Error(), nil)
 		return &rbacResources.serviceAccount, err
 	}
 	if len(rbacResources.clusterRoles) > 0 {
 		for _, clusterRole := range rbacResources.clusterRoles {
-			clusterRole := clusterRole
 			if err := rbacHandler.createClusterRole(&clusterRole); err != nil {
 				logger.Error(err.Error(), nil)
 				return &rbacResources.serviceAccount, err
@@ -581,14 +592,12 @@ func CreateRBAC(user *tokenhandler.User, config *Config, logger logur.Logger) (*
 		}
 	}
 	for _, clusterRoleBinding := range rbacResources.clusterRoleBindings {
-		clusterRoleBinding := clusterRoleBinding
 		if err := rbacHandler.createClusterRoleBinding(&clusterRoleBinding); err != nil {
 			logger.Error(err.Error(), nil)
 			return &rbacResources.serviceAccount, err
 		}
 	}
 	for _, roleBinding := range rbacResources.roleBindings {
-		roleBinding := roleBinding
 		if err := rbacHandler.createRoleBinding(&roleBinding); err != nil {
 			logger.Error(err.Error(), nil)
 			return &rbacResources.serviceAccount, err
@@ -608,7 +617,7 @@ func (rh *RBACHandler) getAndCheckSA(saName string) (*apicorev1.ServiceAccount, 
 	if err != nil {
 		return nil, emperror.Wrap(err, "unable to get ServiceAccount details")
 	}
-	if label, ok := saDetails.ObjectMeta.Labels[defautlLabelKey]; !ok || label != defaultLabel[defautlLabelKey] {
+	if label, ok := saDetails.Labels[defautlLabelKey]; !ok || label != defaultLabel[defautlLabelKey] {
 		return nil, emperror.WrapWith(errors.New("label mismatch in serviceaccount"),
 			"getting not jwt-to-rbac generated ServiceAccount is forbidden",
 			defautlLabelKey, defaultLabel[defautlLabelKey],
@@ -626,7 +635,7 @@ func (rh *RBACHandler) getSAReference(saName string) ([]metav1.OwnerReference, e
 		APIVersion: "v1",
 		Kind:       "ServiceAccount",
 		Name:       saName,
-		UID:        saDetails.ObjectMeta.UID,
+		UID:        saDetails.UID,
 	}
 
 	return []metav1.OwnerReference{owner}, nil
@@ -699,11 +708,27 @@ func GetK8sToken(saName string, config *Config, logger logur.Logger) ([]*SACrede
 }
 
 func (rh *RBACHandler) listSACredentials(saName string) ([]*SACredential, error) {
-	saDetails, err := rh.getAndCheckSA(saName)
+	secrets, err := rh.listSASecrets(saName)
 	if err != nil {
 		return nil, err
 	}
 	var saCreds []*SACredential
+	for _, secret := range secrets {
+		saCreds = append(saCreds, &SACredential{
+			Name: secret.Name,
+			Data: secret.Data,
+		})
+	}
+
+	return saCreds, nil
+}
+
+func (rh *RBACHandler) listSASecrets(saName string) ([]*apicorev1.Secret, error) {
+	saDetails, err := rh.getAndCheckSA(saName)
+	if err != nil {
+		return nil, err
+	}
+	var saSecrets []*apicorev1.Secret
 
 	labelSelect := fmt.Sprintf("%s=%s", defautlLabelKey, defaultLabel[defautlLabelKey])
 	listOptions := metav1.ListOptions{
@@ -721,16 +746,75 @@ func (rh *RBACHandler) listSACredentials(saName string) ([]*SACredential, error)
 				if err != nil {
 					return nil, err
 				}
-				saCred := &SACredential{
-					Name: secret.Name,
-					Data: secret.Data,
-				}
-				saCreds = append(saCreds, saCred)
+				saSecrets = append(saSecrets, secret)
 			}
 		}
 	}
 
-	return saCreds, nil
+	return saSecrets, nil
+}
+
+func latestTokenSecret(secrets []*apicorev1.Secret) (*apicorev1.Secret, error) {
+	var tokenSecrets []*apicorev1.Secret
+	for _, secret := range secrets {
+		if len(secret.Data[apicorev1.ServiceAccountTokenKey]) > 0 {
+			tokenSecrets = append(tokenSecrets, secret)
+		}
+	}
+	if len(tokenSecrets) == 0 {
+		return nil, errors.New("service account has no token")
+	}
+	sort.SliceStable(tokenSecrets, func(i, j int) bool {
+		return tokenSecrets[j].CreationTimestamp.Before(&tokenSecrets[i].CreationTimestamp)
+	})
+	return tokenSecrets[0], nil
+}
+
+func generateKubeconfig(saName string, clusterName string, server string, secret *apicorev1.Secret) ([]byte, error) {
+	contextName := saName + "@" + clusterName
+	kubeconfig := clientcmdapi.NewConfig()
+	kubeconfig.Clusters[clusterName] = &clientcmdapi.Cluster{
+		Server:                   server,
+		CertificateAuthorityData: secret.Data[apicorev1.ServiceAccountRootCAKey],
+	}
+	kubeconfig.AuthInfos[saName] = &clientcmdapi.AuthInfo{
+		Token: string(secret.Data[apicorev1.ServiceAccountTokenKey]),
+	}
+	kubeconfig.Contexts[contextName] = &clientcmdapi.Context{
+		Cluster:   clusterName,
+		AuthInfo:  saName,
+		Namespace: string(secret.Data[apicorev1.ServiceAccountNamespaceKey]),
+	}
+	kubeconfig.CurrentContext = contextName
+	b, err := clientcmd.Write(*kubeconfig)
+	if err != nil {
+		return nil, emperror.Wrap(err, "failed to serialize kubeconfig")
+	}
+	return b, nil
+}
+
+func GetKubeconfig(saName string, config *Config, logger logur.Logger) ([]byte, error) {
+	rbacHandler, err := NewRBACHandler(config.KubeConfig, logger)
+	if err != nil {
+		return nil, err
+	}
+	secrets, err := rbacHandler.listSASecrets(saName)
+	if err != nil {
+		return nil, err
+	}
+	secret, err := latestTokenSecret(secrets)
+	if err != nil {
+		return nil, emperror.With(err, "service_account", saName)
+	}
+	clusterName := config.ClusterName
+	if clusterName == "" {
+		clusterName = "kubernetes"
+	}
+	server := config.ClusterServer
+	if server == "" {
+		server = rbacHandler.host
+	}
+	return generateKubeconfig(saName, clusterName, server, secret)
 }
 
 func (rh *RBACHandler) getSecret(name string) (*apicorev1.Secret, error) {
